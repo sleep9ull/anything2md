@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from urllib.parse import quote
 
@@ -27,6 +28,7 @@ def create_app() -> None:
     @ui.page("/")
     async def index() -> None:
         source_path: Path | None = None
+        download_path: Path | None = None
 
         ui.colors(primary="#18181b", secondary="#f4f4f5", accent="#18181b")
         ui.query("body").classes("a2m-body")
@@ -36,7 +38,11 @@ def create_app() -> None:
                 with ui.row().classes("items-center gap-3"):
                     ui.label("anything2md").classes("a2m-brand")
                     ui.label("Local").classes("a2m-badge")
-                ui.label("PDF to QMD Markdown").classes("a2m-topbar-meta")
+                ui.link(
+                    "/ GITHUB",
+                    "https://github.com/sleep9ull/anything2md",
+                    new_tab=True,
+                ).classes("a2m-topbar-link")
 
             with ui.element("section").classes("a2m-hero"):
                 with ui.column().classes("a2m-hero-copy"):
@@ -50,14 +56,30 @@ def create_app() -> None:
                             ui.label("Conversion").classes("a2m-section-title")
                         status = ui.label("Waiting for upload").classes("a2m-status")
 
-                    def show_pdf_preview(upload_path: Path) -> None:
+                    async def show_pdf_preview(upload_path: Path) -> None:
                         pdf_empty.visible = False
-                        pdf_iframe.visible = True
-                        pdf_iframe.props(f"src={_pdf_static_url(upload_path)}")
-                        pdf_iframe.update()
+                        pdf_pages.visible = True
+                        pdf_pages.clear()
+                        try:
+                            page_urls = await nicegui_run.io_bound(
+                                _render_pdf_preview_pages, upload_path
+                            )
+                        except Exception as error:  # pragma: no cover - visual fallback
+                            pdf_pages.visible = False
+                            pdf_empty.visible = True
+                            pdf_empty_kicker.text = "PDF"
+                            pdf_empty_title.text = "Preview failed"
+                            pdf_empty_copy.text = f"PDF preview could not be rendered: {error}"
+                            return
+
+                        with pdf_pages:
+                            for page_url in page_urls:
+                                ui.image(page_url).classes("a2m-pdf-page-image")
+                        pdf_pages.update()
 
                     def show_empty_pdf_preview() -> None:
-                        pdf_iframe.visible = False
+                        pdf_pages.clear()
+                        pdf_pages.visible = False
                         pdf_empty.visible = True
                         pdf_empty_kicker.text = "PDF"
                         pdf_empty_title.text = "Upload a PDF"
@@ -66,7 +88,8 @@ def create_app() -> None:
                         )
 
                     def show_unsupported_preview(upload_path: Path) -> None:
-                        pdf_iframe.visible = False
+                        pdf_pages.clear()
+                        pdf_pages.visible = False
                         pdf_empty.visible = True
                         pdf_empty_kicker.text = upload_path.suffix.lower().lstrip(".") or "file"
                         pdf_empty_title.text = upload_path.name
@@ -100,28 +123,34 @@ def create_app() -> None:
                                 )
                                 selected_file.visible = True
                                 if upload_path.suffix.lower() == ".pdf":
-                                    show_pdf_preview(upload_path)
+                                    await show_pdf_preview(upload_path)
                                 else:
                                     show_unsupported_preview(upload_path)
                                 status.text = "Ready to convert"
                                 convert_button.enable()
 
-                            uploader = ui.upload(
-                                on_upload=handle_upload,
-                                auto_upload=True,
-                                label="Drop files here",
-                            ).props("accept=.pdf,.docx,.pptx,.xlsx flat bordered").classes(
-                                "a2m-upload"
-                            )
-                            with ui.row().classes("a2m-selected-file") as selected_file:
-                                with ui.column().classes("gap-1 min-w-0"):
-                                    selected_file_name = ui.label("").classes(
-                                        "a2m-selected-file-name"
+                            with ui.element("div").classes("a2m-upload-shell"):
+                                uploader = ui.upload(
+                                    on_upload=handle_upload,
+                                    auto_upload=True,
+                                    label="Drop files here",
+                                ).props(
+                                    "accept=.pdf,.docx,.pptx,.xlsx flat bordered"
+                                ).classes("a2m-upload")
+                                with ui.row().classes("a2m-selected-file") as selected_file:
+                                    with ui.column().classes("gap-1 min-w-0"):
+                                        selected_file_name = ui.label("").classes(
+                                            "a2m-selected-file-name"
+                                        )
+                                        selected_file_meta = ui.label("").classes(
+                                            "a2m-selected-file-meta"
+                                        )
+                                    ui.button(
+                                        icon="close",
+                                        on_click=lambda: reset_workspace(),
+                                    ).props("flat round dense").classes(
+                                        "a2m-selected-file-remove"
                                     )
-                                    selected_file_meta = ui.label("").classes(
-                                        "a2m-selected-file-meta"
-                                    )
-                                ui.icon("check").classes("a2m-selected-file-icon")
                             selected_file.visible = False
 
                         with ui.element("div").classes("a2m-settings-card"):
@@ -176,18 +205,21 @@ def create_app() -> None:
                                 pdf_empty_copy = ui.label(
                                     "The original file will render in this panel before conversion."
                                 ).classes("a2m-pdf-copy")
-                            pdf_iframe = ui.element("iframe").classes("a2m-pdf-iframe").props(
-                                'title="Original PDF preview"'
-                            )
-                            pdf_iframe.visible = False
+                            pdf_pages = ui.column().classes("a2m-pdf-pages")
+                            pdf_pages.visible = False
 
                     with ui.element("div").classes("a2m-panel a2m-markdown-preview"):
                         with ui.row().classes("items-center justify-between w-full"):
                             ui.label("Converted Markdown").classes("a2m-section-title")
                             with ui.row().classes("items-center gap-2"):
-                                download_link = ui.link("Download", "#").props(
-                                    'download=""'
-                                ).classes("a2m-download a2m-download-disabled")
+                                download_button = ui.button(
+                                    "Download",
+                                    icon="download",
+                                    on_click=lambda: handle_download(),
+                                ).props("flat no-caps").classes(
+                                    "a2m-download a2m-download-disabled"
+                                )
+                                download_button.disable()
                                 markdown_view = ui.toggle(
                                     {"source": "Source", "preview": "Preview"},
                                     value="source",
@@ -221,6 +253,7 @@ def create_app() -> None:
                 ).classes("a2m-footer-secondary")
 
         async def handle_convert() -> None:
+            nonlocal download_path
             if source_path is None:
                 status.text = "Upload a document first"
                 return
@@ -246,10 +279,9 @@ def create_app() -> None:
 
             output_path = settings.output_dir / f"{source_path.stem}.qmd"
             output_path.write_text(result.markdown, encoding="utf-8")
-            download_link.props(
-                f'href="{_output_static_url(output_path)}" download="{output_path.name}"'
-            )
-            download_link.classes(remove="a2m-download-disabled")
+            download_path = output_path
+            download_button.enable()
+            download_button.classes(remove="a2m-download-disabled")
             markdown_preview.value = result.markdown
             markdown_rendered.set_content(_renderable_markdown(result.markdown))
             markdown_state.text = "Ready"
@@ -261,9 +293,20 @@ def create_app() -> None:
             status.text = "Converted"
             convert_button.enable()
 
+        def handle_download() -> None:
+            if download_path is None:
+                status.text = "Convert a document before downloading"
+                return
+            ui.download.file(
+                download_path,
+                filename=download_path.name,
+                media_type="text/markdown; charset=utf-8",
+            )
+
         def reset_workspace() -> None:
-            nonlocal source_path
+            nonlocal download_path, source_path
             source_path = None
+            download_path = None
             uploader.reset()
             upload_status.text = "No file"
             source_meta.text = "PDF preview is available immediately after upload."
@@ -272,8 +315,8 @@ def create_app() -> None:
             selected_file_meta.text = ""
             markdown_preview.value = _empty_markdown_preview()
             markdown_rendered.set_content(_renderable_markdown(_empty_markdown_preview()))
-            download_link.props('href="#" download=""')
-            download_link.classes(add="a2m-download-disabled")
+            download_button.disable()
+            download_button.classes(add="a2m-download-disabled")
             markdown_view.value = "source"
             sync_markdown_view()
             markdown_state.text = "Empty"
@@ -410,8 +453,28 @@ def _parser_meta_text(mode: str) -> str:
     return f"Parser: {mode} / {engine}"
 
 
-def _pdf_static_url(source_path: Path) -> str:
-    return f"/uploads/{quote(source_path.name, safe='')}#toolbar=0&navpanes=0&scrollbar=0&view=FitH"
+def _render_pdf_preview_pages(source_path: Path) -> list[str]:
+    import pymupdf
+
+    preview_dir = settings.upload_dir / f"{source_path.stem}.preview"
+    if preview_dir.exists():
+        shutil.rmtree(preview_dir)
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    page_urls: list[str] = []
+    with pymupdf.open(source_path) as document:
+        for page_index in range(document.page_count):
+            page = document.load_page(page_index)
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(1.4, 1.4), alpha=False)
+            page_path = preview_dir / f"page-{page_index + 1:03}.png"
+            pixmap.save(page_path)
+            page_urls.append(_upload_static_url(page_path))
+    return page_urls
+
+
+def _upload_static_url(upload_path: Path) -> str:
+    relative_path = upload_path.relative_to(settings.upload_dir)
+    return f"/uploads/{quote(relative_path.as_posix(), safe='/')}"
 
 
 def _output_static_url(output_path: Path) -> str:
@@ -492,11 +555,22 @@ def _install_theme() -> None:
             padding: 0 10px;
         }
 
-        .a2m-topbar-meta,
+        .a2m-topbar-link,
         .a2m-muted {
             color: var(--a2m-muted);
             font-size: 13px;
             line-height: 1.6;
+        }
+
+        .a2m-topbar-link {
+            font-family: var(--a2m-mono);
+            letter-spacing: 0;
+            text-decoration: none;
+            text-transform: uppercase;
+        }
+
+        .a2m-topbar-link:hover {
+            color: var(--a2m-fg);
         }
 
         .a2m-hero {
@@ -645,7 +719,7 @@ def _install_theme() -> None:
 
         .a2m-section-title {
             color: var(--a2m-fg);
-            font-size: 14px;
+            font-size: 16px;
             font-weight: 650;
             letter-spacing: 0;
         }
@@ -784,6 +858,7 @@ def _install_theme() -> None:
 
         .a2m-download {
             align-items: center;
+            background: #ffffff !important;
             border: 1px solid var(--a2m-border);
             border-radius: 8px;
             color: #3f3f46 !important;
@@ -795,9 +870,7 @@ def _install_theme() -> None:
             text-decoration: none;
         }
 
-        .a2m-download::before {
-            content: "download";
-            font-family: "Material Icons";
+        .a2m-download .q-icon {
             font-size: 16px;
             margin-right: 6px;
         }
@@ -816,6 +889,11 @@ def _install_theme() -> None:
         .a2m-input .q-field__control::before,
         .a2m-markdown-box .q-field__control::before {
             border-color: var(--a2m-border);
+        }
+
+        .a2m-upload-shell {
+            position: relative;
+            width: 100%;
         }
 
         .a2m-upload {
@@ -984,17 +1062,25 @@ def _install_theme() -> None:
         .a2m-selected-file {
             align-items: center;
             background: #ffffff;
-            border: 1px solid var(--a2m-border);
-            border-radius: 8px;
+            border: 2px dashed #d4d4d8;
+            border-radius: 12px;
+            bottom: 0;
             display: flex;
+            gap: 16px;
+            inset: 0;
             justify-content: space-between;
-            padding: 12px 14px;
+            min-height: 180px;
+            padding: 24px 28px;
+            pointer-events: none;
+            position: absolute;
+            top: 0;
             width: 100%;
+            z-index: 5;
         }
 
         .a2m-selected-file-name {
             color: var(--a2m-fg);
-            font-size: 13px;
+            font-size: 14px;
             font-weight: 600;
             line-height: 1.4;
             overflow-wrap: anywhere;
@@ -1007,9 +1093,18 @@ def _install_theme() -> None:
             line-height: 1.4;
         }
 
-        .a2m-selected-file-icon {
+        .a2m-selected-file-remove {
+            background: #f4f4f5 !important;
+            border: 1px solid var(--a2m-border);
             color: #18181b;
             flex: 0 0 auto;
+            height: 34px;
+            pointer-events: auto;
+            width: 34px;
+        }
+
+        .a2m-selected-file-remove .q-icon {
+            font-size: 18px;
         }
 
         .a2m-actions {
@@ -1111,15 +1206,30 @@ def _install_theme() -> None:
             border-radius: 8px;
             flex: 1;
             min-height: 680px;
+            overflow: visible;
+            width: 100%;
+        }
+
+        .a2m-pdf-pages {
+            align-items: stretch;
+            display: flex;
+            gap: 14px;
+            padding: 14px;
+            width: 100%;
+        }
+
+        .a2m-pdf-page-image {
+            background: #ffffff;
+            border: 1px solid var(--a2m-border);
+            border-radius: 4px;
+            box-shadow: 0 1px 0 rgba(24, 24, 27, 0.04);
             overflow: hidden;
             width: 100%;
         }
 
-        .a2m-pdf-iframe {
-            background: #ffffff;
-            border: 0;
+        .a2m-pdf-page-image .q-img,
+        .a2m-pdf-page-image img {
             display: block;
-            height: 680px;
             width: 100%;
         }
 
@@ -1269,7 +1379,6 @@ def _install_theme() -> None:
                 min-height: 360px;
             }
 
-            .a2m-pdf-iframe,
             .a2m-markdown-box textarea {
                 min-height: 340px;
                 height: 340px;
